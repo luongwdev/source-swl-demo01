@@ -1,0 +1,72 @@
+-- Video 1 demo: Database indexes (PostgreSQL 14+)
+-- Quick start with Docker:
+--   docker run --name idxdemo -e POSTGRES_PASSWORD=demo -p 5432:5432 -d postgres:16
+--   docker exec -it idxdemo psql -U postgres
+-- In psql, turn on timing:  \timing on
+
+-- ===== SETUP (0:40) =====
+DROP TABLE IF EXISTS users;
+CREATE TABLE users (
+    id          BIGSERIAL PRIMARY KEY,
+    email       TEXT NOT NULL,
+    country     TEXT NOT NULL,
+    is_active   BOOLEAN NOT NULL,
+    created_at  TIMESTAMP NOT NULL
+);
+
+INSERT INTO users (email, country, is_active, created_at)
+SELECT
+    'user' || g || '@example.com',
+    (ARRAY['VN','US','IN','DE','JP','BR','GB','FR'])[1 + (g % 8)],
+    (g % 20) <> 0,                                   -- ~95% active
+    TIMESTAMP '2020-01-01' + (g % 1800) * INTERVAL '1 day'
+FROM generate_series(1, 10000000) AS g;
+
+ANALYZE users;
+
+-- ===== SLOW QUERY (1:40) =====  -> note the time + "Seq Scan"
+EXPLAIN ANALYZE
+SELECT * FROM users WHERE email = 'user5000000@example.com';
+
+-- ===== THE FIX (2:50) =====
+CREATE INDEX idx_users_email ON users (email);
+
+EXPLAIN ANALYZE                                       -- -> "Index Scan", note the time
+SELECT * FROM users WHERE email = 'user5000000@example.com';
+
+-- ===== COMPOSITE INDEX (5:30) =====
+EXPLAIN ANALYZE
+SELECT * FROM users WHERE country = 'VN' AND created_at > '2024-10-01';
+
+CREATE INDEX idx_users_country_created ON users (country, created_at);
+
+EXPLAIN ANALYZE
+SELECT * FROM users WHERE country = 'VN' AND created_at > '2024-10-01';
+
+-- Leftmost rule: filtering only on the 2nd column
+EXPLAIN ANALYZE
+SELECT * FROM users WHERE created_at > '2024-10-01';
+
+-- ===== MISTAKE 1: function on column (6:50) =====
+EXPLAIN ANALYZE
+SELECT * FROM users WHERE LOWER(email) = 'user42@example.com';   -- Seq Scan
+
+CREATE INDEX idx_users_lower_email ON users (LOWER(email));
+EXPLAIN ANALYZE
+SELECT * FROM users WHERE LOWER(email) = 'user42@example.com';   -- uses the expression index
+
+-- ===== MISTAKE 2: leading wildcard =====
+EXPLAIN ANALYZE
+SELECT * FROM users WHERE email LIKE '%999999@example.com';      -- Seq Scan
+
+-- ===== MISTAKE 3: low selectivity =====
+CREATE INDEX idx_users_active ON users (is_active);
+EXPLAIN ANALYZE
+SELECT * FROM users WHERE is_active = true;                      -- planner likely ignores the index
+
+-- ===== COST OF INDEXES (8:40) =====
+SELECT pg_size_pretty(pg_relation_size('users'))        AS table_size,
+       pg_size_pretty(pg_indexes_size('users'))         AS all_indexes_size;
+
+-- Cleanup
+-- DROP TABLE users;
